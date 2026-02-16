@@ -1,0 +1,263 @@
+From e3ce1e17a161ffdcf6d3d18c032aca84908aff63 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Thu, 19 Feb 2026 03:44:39 +0000
+Subject: [PATCH 01/20] boot: fit: support generating DM verity cmdline
+ parameters
+
+Add fit_verity_setup_cmdline(): when a FILESYSTEM loadable carries a
+dm-verity subnode, construct the dm-mod.create= kernel cmdline parameter
+from the verity metadata (block-size, data-blocks, algo, root-hash,
+salt) and append it to bootargs.
+
+Also add dm-mod.waitfor=/dev/fit0[,/dev/fitN] for each dm-verity device
+so the kernel waits for the underlying FIT block device to appear before
+setting up device-mapper targets. This is needed when the block driver
+probes late, e.g. because it depends on NVMEM calibration data.
+
+hash_start_block is set to data_blocks + 1 to skip the verity
+superblock (512 bytes padded to hash_block_size), matching what
+veritysetup open passes via libdevmapper.
+
+The dm-verity target references /dev/fitN where N is the loadable's
+index in the configuration -- matching the order Linux's FIT block
+driver assigns block devices.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+New patch in v2.
+---
+ boot/Kconfig     |  17 ++++++
+ boot/image-fit.c | 156 +++++++++++++++++++++++++++++++++++++++++++++++
+ include/image.h  |  26 ++++++++
+ 3 files changed, 199 insertions(+)
+
+--- a/boot/Kconfig
++++ b/boot/Kconfig
+@@ -149,6 +149,23 @@ config FIT_CIPHER
+ 	  Enable the feature of data ciphering/unciphering in the tool mkimage
+ 	  and in the u-boot support of the FIT image.
+ 
++config FIT_VERITY
++	bool "dm-verity boot parameter generation from FIT metadata"
++	depends on FIT && OF_LIBFDT && BOOTSTD
++	help
++	  When a FIT configuration contains loadable sub-images of type
++	  IH_TYPE_FILESYSTEM with a dm-verity subnode, this option enables
++	  building the dm-mod.create= and dm-mod.waitfor= kernel
++	  command-line parameters from the verity metadata (algo,
++	  block-size, data-blocks, root-hash, salt) stored in the FIT.
++
++	  The generated parameters reference /dev/fitN block devices that
++	  Linux's uImage.FIT block driver assigns to loadable sub-images.
++
++	  fit_verity_build_params() directly sets dm-mod.create,
++	  dm-mod.waitfor on the bootflow command line via
++	  bootflow_cmdline_set_arg().
++
+ config FIT_VERBOSE
+ 	bool "Show verbose messages when FIT images fail"
+ 	help
+--- a/boot/image-fit.c
++++ b/boot/image-fit.c
+@@ -21,6 +21,7 @@
+ #include <linux/sizes.h>
+ #include <errno.h>
+ #include <log.h>
++#include <bootflow.h>
+ #include <mapmem.h>
+ #include <asm/io.h>
+ #include <malloc.h>
+@@ -2562,3 +2563,158 @@ out:
+ 	return fdt_noffset;
+ }
+ #endif
++
++#if !defined(USE_HOSTCC) && CONFIG_IS_ENABLED(FIT_VERITY)
++/**
++ * fit_verity_build_params() - set dm-verity cmdline args on a bootflow
++ * @fit:		pointer to the FIT blob
++ * @conf_noffset:	configuration node offset in @fit
++ * @bflow:		bootflow whose cmdline will be updated
++ *
++ * Iterates the ``loadables`` list of the selected FIT configuration.
++ * For each loadable that is an IH_TYPE_FILESYSTEM image carrying a
++ * ``dm-verity`` subnode, a dm-verity target specification referencing
++ * the corresponding /dev/fitN block device is constructed.
++ *
++ * hash_start_block is set to data_blocks + 1 to skip the verity
++ * superblock (512 bytes padded to hash_block_size), matching what
++ * veritysetup open passes via libdevmapper.
++ *
++ * Linux's FIT block driver assigns /dev/fit0, /dev/fit1, ... to
++ * loadable sub-images in the order they appear in the configuration.
++ *
++ * When at least one verity target is found, this function sets
++ * dm-mod.create, dm-mod.waitfor on @bflow via
++ * bootflow_cmdline_set_arg().
++ *
++ * Return: number of verity targets configured (>0), 0 if none found,
++ *	   negative errno on error
++ */
++int fit_verity_build_params(const void *fit, int conf_noffset,
++			    struct bootflow *bflow)
++{
++	int images_noffset, dm_create_len = 0, dm_waitfor_len = 0;
++	char *dm_create = NULL, *dm_waitfor = NULL;
++	const char *uname;
++	int loadable_idx;
++	int found = 0;
++	int ret = 0;
++
++	images_noffset = fdt_path_offset(fit, FIT_IMAGES_PATH);
++	if (images_noffset < 0)
++		return 0;
++
++	for (loadable_idx = 0;
++	     (uname = fdt_stringlist_get(fit, conf_noffset,
++					 FIT_LOADABLE_PROP,
++					 loadable_idx, NULL));
++	     loadable_idx++) {
++		int img_noffset, verity_node;
++		const fdt32_t *val;
++		int block_size, data_blocks;
++		unsigned long data_sectors;
++		const char *algo, *root_hash, *salt;
++		u8 img_type;
++		char *tmp;
++		int need;
++
++		img_noffset = fdt_subnode_offset(fit, images_noffset, uname);
++		if (img_noffset < 0)
++			continue;
++
++		if (fit_image_get_type(fit, img_noffset, &img_type) ||
++		    img_type != IH_TYPE_FILESYSTEM)
++			continue;
++
++		verity_node = fdt_subnode_offset(fit, img_noffset,
++						"dm-verity");
++		if (verity_node < 0)
++			continue;
++
++		val = fdt_getprop(fit, verity_node, "block-size", NULL);
++		if (!val)
++			continue;
++		block_size = fdt32_to_cpu(*val);
++
++		val = fdt_getprop(fit, verity_node, "data-blocks", NULL);
++		if (!val)
++			continue;
++		data_blocks = fdt32_to_cpu(*val);
++
++		if (!block_size || !data_blocks || block_size < 512)
++			continue;
++
++		algo = fdt_getprop(fit, verity_node, "algo", NULL);
++		root_hash = fdt_getprop(fit, verity_node, "root-hash", NULL);
++		salt = fdt_getprop(fit, verity_node, "salt", NULL);
++		if (!algo || !root_hash || !salt)
++			continue;
++
++		data_sectors = (unsigned long)data_blocks *
++			       ((unsigned long)block_size / 512);
++
++		/* Grow dm_create buffer */
++		need = snprintf(NULL, 0,
++				"%s"
++				"verity-root,,0,ro,0 %lu verity 1 "
++				"/dev/fit%d /dev/fit%d "
++				"%d %d %d %d %s %s %s",
++				found ? ";" : "",
++				data_sectors, loadable_idx, loadable_idx,
++				block_size, block_size,
++				data_blocks, data_blocks + 1,
++				algo, root_hash, salt);
++		tmp = realloc(dm_create, dm_create_len + need + 1);
++		if (!tmp) {
++			ret = -ENOMEM;
++			goto out;
++		}
++		dm_create = tmp;
++		sprintf(dm_create + dm_create_len,
++			"%s"
++			"verity-root,,0,ro,0 %lu verity 1 "
++			"/dev/fit%d /dev/fit%d "
++			"%d %d %d %d %s %s %s",
++			found ? ";" : "",
++			data_sectors, loadable_idx, loadable_idx,
++			block_size, block_size,
++			data_blocks, data_blocks + 1,
++			algo, root_hash, salt);
++		dm_create_len += need;
++
++		/* Grow dm_waitfor buffer */
++		need = snprintf(NULL, 0, "%s/dev/fit%d",
++				dm_waitfor_len ? " " : "",
++				loadable_idx);
++		tmp = realloc(dm_waitfor, dm_waitfor_len + need + 1);
++		if (!tmp) {
++			ret = -ENOMEM;
++			goto out;
++		}
++		dm_waitfor = tmp;
++		sprintf(dm_waitfor + dm_waitfor_len, "%s/dev/fit%d",
++			dm_waitfor_len ? "," : "",
++			loadable_idx);
++		dm_waitfor_len += need;
++
++		found++;
++	}
++
++	if (found) {
++		ret = bootflow_cmdline_set_arg(bflow, "dm-mod.create",
++					       dm_create, false);
++		if (ret)
++			goto out;
++
++		ret = bootflow_cmdline_set_arg(bflow, "dm-mod.waitfor",
++					       dm_waitfor, false);
++		if (ret)
++			goto out;
++	}
++
++out:
++	free(dm_create);
++	free(dm_waitfor);
++	return ret ? ret : found;
++}
++#endif /* FIT_VERITY */
+--- a/include/image.h
++++ b/include/image.h
+@@ -755,6 +755,32 @@ int fit_image_load(struct bootm_headers
+ 		   int arch, int image_ph_type, int bootstage_id,
+ 		   enum fit_load_op load_op, ulong *datap, ulong *lenp);
+ 
++struct bootflow;
++
++/**
++ * fit_verity_build_params() - set dm-verity cmdline args on a bootflow
++ * @fit:		pointer to the FIT blob
++ * @conf_noffset:	configuration node offset in @fit
++ * @bflow:		bootflow whose cmdline will be updated
++ *
++ * When at least one FIT loadable carries a dm-verity subnode, this
++ * function sets dm-mod.create, dm-mod.waitfor, root=/dev/dm-0 and
++ * rootwait on @bflow via bootflow_cmdline_set_arg().
++ *
++ * Return: number of verity targets configured (>0), 0 if none found,
++ *	   negative errno on error
++ */
++#if !defined(USE_HOSTCC) && CONFIG_IS_ENABLED(FIT_VERITY)
++int fit_verity_build_params(const void *fit, int conf_noffset,
++			    struct bootflow *bflow);
++#else
++static inline int fit_verity_build_params(const void *fit, int conf_noffset,
++					  struct bootflow *bflow)
++{
++	return 0;
++}
++#endif
++
+ /**
+  * image_locate_script() - Locate the raw script in an image
+  *

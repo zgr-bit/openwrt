@@ -1,0 +1,252 @@
+From 178fd5c90229ed9f4a3e4a9bd440203dd04c1c9a Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Tue, 24 Feb 2026 01:54:31 +0000
+Subject: [PATCH 02/20] doc: fit: add dm-verity boot parameter documentation
+
+Add documentation for CONFIG_FIT_VERITY which allows U-Boot to
+construct dm-mod.create= and dm-mod.waitfor= kernel command-line
+parameters from dm-verity metadata embedded in FIT filesystem
+sub-images.
+
+The new document covers the relationship between FIT
+loadable indices and the /dev/fitN block devices that the Linux
+uImage.FIT block driver creates, provides a complete .its example
+with a dm-verity-protected SquashFS root filesystem, describes all
+required dm-verity subnode properties and explains how to generate
+the verity metadata using veritysetup format.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+New patch in v2.
+---
+ doc/usage/fit/dm-verity.rst | 213 ++++++++++++++++++++++++++++++++++++
+ doc/usage/fit/index.rst     |   1 +
+ 2 files changed, 214 insertions(+)
+ create mode 100644 doc/usage/fit/dm-verity.rst
+
+--- /dev/null
++++ b/doc/usage/fit/dm-verity.rst
+@@ -0,0 +1,213 @@
++.. SPDX-License-Identifier: GPL-2.0+
++
++FIT dm-verity Boot Parameters
++=============================
++
++Introduction
++------------
++
++Linux's dm-verity device-mapper target provides transparent integrity
++checking of block devices using a Merkle tree.  It is commonly used to
++protect read-only root filesystems such as SquashFS images.
++
++When a FIT image packages the root filesystem as a loadable sub-image of
++type ``filesystem`` (``IH_TYPE_FILESYSTEM``), the verity metadata can be
++stored alongside the image data in a ``dm-verity`` subnode.  U-Boot reads
++this metadata at boot time and generates the kernel command-line parameters
++that Linux needs to activate the verity target, eliminating the need for
++an initramfs or userspace helper to set up dm-verity.
++
++This feature is enabled by ``CONFIG_FIT_VERITY`` (see ``boot/Kconfig``).
++
++Prerequisites
++-------------
++
++* **Linux uImage.FIT block driver** – the kernel must include the FIT block
++  driver that exposes loadable sub-images as ``/dev/fit0``, ``/dev/fit1``,
++  etc.  The driver assigns device numbers in the order loadables appear in
++  the FIT configuration.
++
++* **dm-verity support in the kernel** – ``CONFIG_DM_VERITY`` must be
++  enabled so the kernel can process the ``dm-mod.create=`` parameter.
++
++* **CONFIG_FIT_VERITY** enabled in U-Boot.
++
++* **CONFIG_BOOTSTD** enabled (the generated parameters are attached to a
++  bootflow via ``bootflow_cmdline_set_arg()``).
++
++* **Boot method support** – ``fit_verity_build_params()`` is not called
++  automatically by ``bootm`` or the FIT image code.  The boot method that
++  handles the FIT must call it explicitly, since neither ``bootm`` nor
++  ``image-fit`` are aware of the bootflow that invoked them.  Any boot
++  method that wants dm-verity support must therefore include this call in
++  its boot path.
++
++How it works
++------------
++
++1. When a boot method selects a FIT configuration, it calls
++   ``fit_verity_build_params()``.
++
++2. The function iterates over every entry in the configuration's
++   ``loadables`` list.
++
++3. For each loadable that is an ``IH_TYPE_FILESYSTEM`` image **and**
++   contains a ``dm-verity`` child node, a dm-verity target specification is
++   built.
++
++4. The dm-verity target references ``/dev/fitN``, where *N* is the
++   zero-based index of the loadable in the configuration.  This matches the
++   numbering used by the Linux FIT block driver.
++
++5. ``hash_start_block`` is set to ``data_blocks + 1`` so that the Merkle
++   tree hash data starts one block after the data region, skipping the
++   512-byte verity superblock (padded to ``block_size``).  This matches the
++   layout produced by ``veritysetup format``.
++
++6. The resulting parameters are set on the bootflow command line:
++
++   ``dm-mod.create=``
++     The full dm-verity target table.  Multiple targets are separated by
++     ``;``.
++
++   ``dm-mod.waitfor=``
++     Comma-separated list of ``/dev/fitN`` devices so the kernel waits for
++     the underlying FIT block devices to appear before activating
++     device-mapper.
++
++   ``root=/dev/dm-0``
++     Points the kernel root mount at the first dm-verity device.
++
++   ``rootwait``
++     Tells the kernel to wait indefinitely for the root device.
++
++FIT image source (.its) example
++-------------------------------
++
++Below is a minimal ``.its`` file showing a kernel and a dm-verity-protected
++root filesystem packaged as a FIT::
++
++    /dts-v1/;
++
++    / {
++        description = "Kernel + dm-verity rootfs";
++        #address-cells = <1>;
++
++        images {
++            kernel {
++                description = "Linux kernel";
++                data = /incbin/("./Image.gz");
++                type = "kernel";
++                arch = "arm64";
++                os = "linux";
++                compression = "gzip";
++                load = <0x44000000>;
++                entry = <0x44000000>;
++            };
++
++            fdt {
++                description = "Device tree blob";
++                data = /incbin/("./board.dtb");
++                type = "flat_dt";
++                arch = "arm64";
++                compression = "none";
++            };
++
++            rootfs {
++                description = "SquashFS root filesystem";
++                data = /incbin/("./rootfs.squashfs");
++                type = "filesystem";
++                arch = "arm64";
++                compression = "none";
++
++                dm-verity {
++                    block-size = <4096>;
++                    data-blocks = <3762>;
++                    algo = "sha256";
++                    root-hash = "8e6791637f93cbb81fc45299e203cbe85ca2e47a38f5051bddeece92d7b1c9f9";
++                    salt = "aa7b11f8db8fe2e5bfd4eca1d18a22b5de7ea39d2e1b93bb7272ce0c6ca3cc8e";
++                };
++            };
++        };
++
++        configurations {
++            default = "config-1";
++            config-1 {
++                description = "Boot with dm-verity rootfs";
++                kernel = "kernel";
++                fdt = "fdt";
++                loadables = "rootfs";
++            };
++        };
++    };
++
++With this configuration U-Boot produces a kernel command line similar to::
++
++    dm-mod.create="verity-root,,0,ro,0 <data_sectors> verity 1 \
++        /dev/fit0 /dev/fit0 4096 4096 3762 3763 sha256 \
++        8e6791637f93cbb81fc45299e203cbe85ca2e47a... \
++        aa7b11f8db8fe2e5bfd4eca1d18a22b5de7ea39d..." \
++    dm-mod.waitfor=/dev/fit0 \
++    root=/dev/dm-0 rootwait
++
++dm-verity subnode properties
++----------------------------
++
++All properties are **required**:
++
++.. list-table::
++   :header-rows: 1
++   :widths: 20 15 65
++
++   * - Property
++     - Type
++     - Description
++   * - ``block-size``
++     - u32
++     - Hash and data block size in bytes (>= 512, typically 4096).
++   * - ``data-blocks``
++     - u32
++     - Number of data blocks in the filesystem image.
++   * - ``algo``
++     - string
++     - Hash algorithm name, e.g. ``"sha256"``.
++   * - ``root-hash``
++     - string
++     - Hex-encoded root hash of the Merkle tree.
++   * - ``salt``
++     - string
++     - Hex-encoded salt used when computing the Merkle tree.
++
++These values are the same ones produced by ``veritysetup format`` and can
++typically be obtained from its output or from the verity superblock.
++
++Generating verity metadata
++--------------------------
++
++To prepare a filesystem image with dm-verity metadata::
++
++    # Create the filesystem image
++    mksquashfs rootfs/ rootfs.squashfs -comp xz
++
++    # Generate the Merkle tree and append it to the image
++    veritysetup format rootfs.squashfs rootfs.squashfs \
++        --hash=sha256 --data-block-size=4096 --hash-block-size=4096
++
++The ``veritysetup format`` command prints ``Root hash``, ``Salt``,
++``Data blocks``, and ``Hash block size`` — use these values to populate the
++``dm-verity`` subnode in the ``.its`` file.
++
++.. note::
++
++   The example above appends the hash tree to the same file as the data.
++   This is the expected layout: data blocks followed by a 512-byte verity
++   superblock (padded to one hash block), followed by the hash-tree blocks.
++
++Kconfig
++-------
++
++``CONFIG_FIT_VERITY``
++  Depends on ``CONFIG_FIT``, ``CONFIG_OF_LIBFDT``, and ``CONFIG_BOOTSTD``.
++  When enabled, ``fit_verity_build_params()`` is compiled into the boot
++  path.  When disabled, the function is a static inline returning 0, so
++  there is no code-size impact.
+--- a/doc/usage/fit/index.rst
++++ b/doc/usage/fit/index.rst
+@@ -11,6 +11,7 @@ images that it reads and boots. Document
+     :maxdepth: 1
+ 
+     beaglebone_vboot
++    dm-verity
+     howto
+     kernel_fdt
+     kernel_fdts_compressed
