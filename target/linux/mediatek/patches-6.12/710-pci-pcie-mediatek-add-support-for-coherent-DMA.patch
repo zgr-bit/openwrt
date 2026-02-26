@@ -89,3 +89,5 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
  	slot = of_get_pci_domain_nr(dev->of_node);
  	if (slot < 0) {
  		for_each_available_child_of_node(node, child) {
+
+
