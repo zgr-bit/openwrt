@@ -1,0 +1,201 @@
+From 1de2279fa4fdff7d540aa24c29293214d56f595c Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Fri, 20 Feb 2026 17:36:28 +0000
+Subject: [PATCH 17/20] boot: bootmeth: openwrt: implement boot via imagemap
+
+Implement the boot() callback for the OpenWrt boot method. Builds
+an imagemap for the boot device, loads the FIT header to detect
+the image format, then invokes bootm with the imagemap device
+so that sub-images are read on demand.
+
+Block, MTD, and UBI backends are selected at runtime based on the
+bootflow's device type.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+Changes since RFC:
+  - Reworked for imagemap driver model (Simon)
+  - Boot via imagemap device instead of bootm cmdline extensions
+  - Supports block, MTD, and UBI backends (absorbed 18/20)
+---
+ boot/bootmeth_openwrt.c | 150 +++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 149 insertions(+), 1 deletion(-)
+
+--- a/boot/bootmeth_openwrt.c
++++ b/boot/bootmeth_openwrt.c
+@@ -13,6 +13,8 @@
+ #include <bootm.h>
+ #include <bootmeth.h>
+ #include <dm.h>
++#include <env.h>
++#include <image.h>
+ #include <imagemap.h>
+ #include <malloc.h>
+ #include <part.h>
+@@ -75,12 +77,155 @@ static int openwrt_read_bootflow(struct
+ 	if (fdt_check_header(hdr))
+ 		return -ENOENT;
+ 
++	bflow->state = BOOTFLOWST_READY;
++
+ 	return 0;
+ }
+ 
++/**
++ * openwrt_prepare_boot() - set up bootm_info, imagemap, and kernel cmdline
++ * @bflow: bootflow to update
++ *
++ * Creates an imagemap for the boot device, initialises a heap-allocated
++ * struct bootm_info, reads ``bootconf``, extracts dm-verity parameters
++ * from the FIT metadata, and populates root= / rootwait in the bootflow
++ * cmdline.
++ *
++ * The resulting ``struct bootm_info`` is stored in bflow->bootmeth_priv
++ * and must be freed by the caller after bootm_run() returns.
++ *
++ * Return: 0 on success, negative errno on error
++ */
++static int openwrt_prepare_boot(struct bootflow *bflow)
++{
++	struct udevice *imdev = NULL;
++	struct bootm_info *bmi;
++	char *addr_img = NULL;
++	const char *conf;
++	void *fit;
++	int verity_count = 0;
++	int ret;
++
++	ret = imagemap_create(bflow->blk ? bflow->blk :
++			      dev_get_parent(bflow->dev),
++			      bflow->fname, bflow->part, &imdev);
++	if (ret)
++		return log_msg_ret("im", ret);
++
++	bmi = calloc(1, sizeof(*bmi));
++	if (!bmi) {
++		ret = -ENOMEM;
++		goto err_imagemap;
++	}
++	bootm_init(bmi);
++	bmi->imagemap = imdev;
++
++	/* FIT config selection via #conf suffix */
++	conf = env_get("bootconf");
++	if (conf) {
++		addr_img = malloc(strlen(conf) + 2);
++		if (!addr_img) {
++			ret = -ENOMEM;
++			goto err_bmi;
++		}
++		sprintf(addr_img, "#%s", conf);
++		bmi->addr_img = addr_img;
++	}
++
++	/*
++	 * Read the FIT metadata (structure block only, not payload data)
++	 * via imagemap so we can extract dm-verity parameters and set up
++	 * root= before entering the bootm state machine.
++	 */
++	fit = imagemap_map(imdev, 0, sizeof(struct fdt_header));
++	if (IS_ERR(fit)) {
++		ret = PTR_ERR(fit);
++		goto err_bmi;
++	}
++
++	if (!fdt_check_header(fit)) {
++		int totalsize = fdt_totalsize(fit);
++
++		fit = imagemap_map(imdev, 0, totalsize);
++		if (IS_ERR(fit)) {
++			ret = PTR_ERR(fit);
++			goto err_bmi;
++		}
++	}
++
++	if (!fdt_check_header(fit)) {
++		int conf_noffset;
++
++		conf_noffset = fit_conf_get_node(fit, conf ?: NULL);
++		if (conf_noffset >= 0)
++			verity_count = fit_verity_build_params(fit,
++							       conf_noffset,
++							       bflow);
++		if (verity_count < 0) {
++			ret = verity_count;
++			goto err_bmi;
++		}
++	}
++
++	bflow->bootmeth_priv = bmi;
++
++	ret = bootflow_cmdline_set_arg(bflow, "root",
++				       (verity_count > 0) ?
++				       "/dev/dm-0" : "/dev/fit0",
++				       false);
++	if (ret)
++		goto err_priv;
++
++	ret = bootflow_cmdline_set_arg(bflow, "rootwait",
++				       BOOTFLOWCL_EMPTY, false);
++	if (ret)
++		goto err_priv;
++
++	return 0;
++
++err_priv:
++	bflow->bootmeth_priv = NULL;
++err_bmi:
++	free(addr_img);
++	free(bmi);
++err_imagemap:
++	imagemap_cleanup(imdev);
++	return log_msg_ret("prep", ret);
++}
++
++#if CONFIG_IS_ENABLED(BOOTSTD_FULL)
++static int openwrt_read_all(struct udevice *dev, struct bootflow *bflow)
++{
++	return openwrt_prepare_boot(bflow);
++}
++#endif /* BOOTSTD_FULL */
++
+ static int openwrt_boot(struct udevice *dev, struct bootflow *bflow)
+ {
+-	return log_msg_ret("nyi", -ENOSYS);
++	struct bootm_info *bmi;
++	int ret;
++
++	/* Prepare bootm_info, imagemap, and cmdline if not done yet */
++	if (!bflow->bootmeth_priv) {
++		ret = openwrt_prepare_boot(bflow);
++		if (ret)
++			return log_msg_ret("prep", ret);
++	}
++
++	bmi = bflow->bootmeth_priv;
++
++	/* Propagate assembled cmdline to bootargs environment */
++	if (bflow->cmdline)
++		env_set("bootargs", bflow->cmdline);
++
++	ret = bootm_run(bmi);
++
++	/* bootm consumed the imagemap — only free our own allocations */
++	free((void *)bmi->addr_img);
++	free(bmi);
++	bflow->bootmeth_priv = NULL;
++
++	return log_msg_ret("run", ret);
+ }
+ 
+ static int openwrt_bootmeth_bind(struct udevice *dev)
+@@ -97,6 +242,9 @@ static struct bootmeth_ops openwrt_bootm
+ 	.check		= openwrt_check,
+ 	.read_bootflow	= openwrt_read_bootflow,
+ 	.boot		= openwrt_boot,
++#if CONFIG_IS_ENABLED(BOOTSTD_FULL)
++	.read_all	= openwrt_read_all,
++#endif /* BOOTSTD_FULL */
+ };
+ 
+ static const struct udevice_id openwrt_bootmeth_ids[] = {
